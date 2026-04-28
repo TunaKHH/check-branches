@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+#
+# check-branches
+#
+# 掃描 CHECK_BRANCHES_ROOT (或指定路徑) 底下每一個 git 專案，
+# 列出 branch 名稱（本地 + 遠端）中包含指定關鍵字的結果。
+
+set -euo pipefail
+
+DEFAULT_ROOT="${CHECK_BRANCHES_ROOT:-/Users/tuna.yu/develop/104}"
+
+ROOT_DIR="$DEFAULT_ROOT"
+IGNORE_CASE=0
+USE_REGEX=0
+SCOPE="both"       # both | local | remote
+DO_FETCH=0
+USE_GITHUB=0
+INCLUDE_PRS=0
+KEYWORD=""
+
+usage() {
+  cat <<'USAGE'
+check-branches
+
+掃描 CHECK_BRANCHES_ROOT (預設: /Users/tuna.yu/develop/104) 或指定路徑底下每一個 git 專案，
+列出 branch 名稱（本地 + 遠端）中包含指定關鍵字的結果。
+
+Usage:
+  check-branches <keyword> [options]
+
+Options:
+  -d, --dir <path>      掃描的根目錄
+  -i, --ignore-case     不區分大小寫 (預設區分)
+  -E, --regex           將 keyword 當 regex 處理 (預設為固定字串)
+  -l, --local-only      只搜尋本地 branch
+  -r, --remote-only     只搜尋遠端 branch
+      --fetch           掃描前先對每個專案 git fetch --all --prune
+  -g, --github          改用 GitHub API (gh) 抓 branch，不依賴本地 refs
+      --include-prs     (搭配 --github) 同時把所有 PR head ref 併進來，
+                        可抓到已刪除但 PR 留過紀錄的歷史 branch
+  -h, --help            顯示說明
+
+Examples:
+  check-branches JIRA-1234
+  check-branches --ignore-case hotfix
+  check-branches --regex '^feature/login'
+  check-branches --fetch PR-5580
+  check-branches --github --include-prs AI-1234
+USAGE
+  exit "${1:-0}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)        usage 0 ;;
+    -d|--dir)         ROOT_DIR="$2"; shift 2 ;;
+    -i|--ignore-case) IGNORE_CASE=1; shift ;;
+    -E|--regex)       USE_REGEX=1; shift ;;
+    -l|--local-only)  SCOPE="local"; shift ;;
+    -r|--remote-only) SCOPE="remote"; shift ;;
+    --fetch)          DO_FETCH=1; shift ;;
+    -g|--github)      USE_GITHUB=1; shift ;;
+    --include-prs)    INCLUDE_PRS=1; shift ;;
+    --)               shift; KEYWORD="${1:-}"; break ;;
+    -*)
+      echo "未知參數: $1" >&2
+      usage 1 ;;
+    *)
+      if [[ -z "$KEYWORD" ]]; then
+        KEYWORD="$1"
+      else
+        echo "多餘參數: $1" >&2
+        usage 1
+      fi
+      shift ;;
+  esac
+done
+
+if [[ -z "$KEYWORD" ]]; then
+  echo "錯誤: 請指定要搜尋的關鍵字" >&2
+  usage 1
+fi
+
+if [[ ! -d "$ROOT_DIR" ]]; then
+  echo "錯誤: 根目錄不存在: $ROOT_DIR" >&2
+  exit 1
+fi
+
+if [[ $USE_GITHUB -eq 1 ]]; then
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "錯誤: --github 模式需要 gh CLI，請先安裝 https://cli.github.com/" >&2
+    exit 1
+  fi
+  if ! gh auth status >/dev/null 2>&1; then
+    echo "錯誤: gh 尚未登入，請先執行 'gh auth login'" >&2
+    exit 1
+  fi
+fi
+if [[ $INCLUDE_PRS -eq 1 && $USE_GITHUB -eq 0 ]]; then
+  echo "警告: --include-prs 需搭配 --github 使用，已忽略" >&2
+  INCLUDE_PRS=0
+fi
+
+# 從 git remote URL 取出 owner/repo (支援 SSH 與 HTTPS)
+extract_owner_repo() {
+  local url="$1"
+  # git@github.com:owner/repo.git  或  https://github.com/owner/repo.git
+  url="${url%.git}"
+  if [[ "$url" =~ github\.com[:/]+([^/]+)/([^/]+)$ ]]; then
+    printf '%s/%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
+# ANSI 顏色（若非 TTY 則不上色）
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_GREEN=$'\033[32m'
+  C_CYAN=$'\033[36m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""
+  C_GREEN=""; C_CYAN=""; C_YELLOW=""; C_RED=""
+fi
+
+# 組 grep 參數
+GREP_OPTS=(-E)
+[[ $IGNORE_CASE -eq 1 ]] && GREP_OPTS+=(-i)
+
+if [[ $USE_REGEX -eq 1 ]]; then
+  PATTERN="$KEYWORD"
+else
+  # 固定字串：跳脫 regex meta 字元
+  PATTERN=$(printf '%s' "$KEYWORD" | sed 's/[][\.^$*+?(){}|\\/]/\\&/g')
+fi
+
+if [[ $USE_GITHUB -eq 1 ]]; then
+  source_desc="github-api"
+  [[ $INCLUDE_PRS -eq 1 ]] && source_desc="github-api+prs"
+else
+  source_desc="local-refs($SCOPE)"
+fi
+
+echo "${C_BOLD}🔍 掃描目錄${C_RESET}: $ROOT_DIR"
+echo "${C_BOLD}🔑 關鍵字${C_RESET}  : $KEYWORD ${C_DIM}(regex=$USE_REGEX, ignore-case=$IGNORE_CASE, source=$source_desc)${C_RESET}"
+echo
+
+total_projects=0
+hit_projects=0
+total_matches=0
+
+# 逐一處理 ROOT_DIR 直屬的子資料夾
+shopt -s nullglob
+for project_dir in "$ROOT_DIR"/*/; do
+  project_dir="${project_dir%/}"
+  project_name="${project_dir##*/}"
+
+  # 必須是 git repo
+  if [[ ! -d "$project_dir/.git" ]] && ! git -C "$project_dir" rev-parse --git-dir >/dev/null 2>&1; then
+    continue
+  fi
+
+  total_projects=$((total_projects + 1))
+
+  # 取 branch 清單
+  branches=""
+
+  if [[ $USE_GITHUB -eq 1 ]]; then
+    origin_url=$(git -C "$project_dir" remote get-url origin 2>/dev/null || echo "")
+    if [[ -z "$origin_url" ]]; then
+      echo "${C_YELLOW}⚠ $project_name 無 origin，略過${C_RESET}"
+      continue
+    fi
+    owner_repo=$(extract_owner_repo "$origin_url" || true)
+    if [[ -z "$owner_repo" ]]; then
+      echo "${C_YELLOW}⚠ $project_name 無法解析為 GitHub repo ($origin_url)，略過${C_RESET}"
+      continue
+    fi
+
+    echo "${C_DIM}↻ gh api $owner_repo ...${C_RESET}" >&2
+    # 現存 branches
+    gh_branches=$(gh api --paginate "repos/$owner_repo/branches" --jq '.[].name' 2>/dev/null || true)
+    lines=""
+    [[ -n "$gh_branches" ]] && lines=$(printf '%s\n' "$gh_branches" | sed 's/^/[branch] /')
+
+    if [[ $INCLUDE_PRS -eq 1 ]]; then
+      # 所有 PR (含 closed) 的 head ref — 可補捉已刪除 branch
+      pr_branches=$(gh api --paginate \
+        "repos/$owner_repo/pulls?state=all&per_page=100" \
+        --jq '.[].head.ref' 2>/dev/null | sort -u || true)
+      if [[ -n "$pr_branches" ]]; then
+        # 標成 [pr-only] 的是不在現存 branch 清單中的
+        existing=$(printf '%s\n' "$gh_branches" | sort -u)
+        pr_only=$(comm -23 <(printf '%s\n' "$pr_branches") <(printf '%s\n' "$existing"))
+        [[ -n "$pr_only" ]] && lines=$(printf '%s\n%s\n' "$lines" "$(printf '%s\n' "$pr_only" | sed 's/^/[pr-only] /')")
+      fi
+    fi
+    branches="$lines"
+  else
+    if [[ $DO_FETCH -eq 1 ]]; then
+      echo "${C_DIM}↻ fetch $project_name ...${C_RESET}"
+      git -C "$project_dir" fetch --all --prune --quiet 2>/dev/null || \
+        echo "  ${C_YELLOW}⚠ fetch 失敗，改用現有 refs${C_RESET}"
+    fi
+
+    case "$SCOPE" in
+      local)
+        branches=$(git -C "$project_dir" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null || true)
+        ;;
+      remote)
+        branches=$(git -C "$project_dir" for-each-ref --format='%(refname:short)' refs/remotes 2>/dev/null \
+                    | grep -v '/HEAD$' || true)
+        ;;
+      both)
+        local_b=$(git -C "$project_dir" for-each-ref --format='[local]  %(refname:short)' refs/heads 2>/dev/null || true)
+        remote_b=$(git -C "$project_dir" for-each-ref --format='[remote] %(refname:short)' refs/remotes 2>/dev/null \
+                     | grep -v '/HEAD$' || true)
+        branches=$(printf '%s\n%s\n' "$local_b" "$remote_b")
+        ;;
+    esac
+  fi
+
+  if [[ -z "${branches// /}" ]]; then
+    continue
+  fi
+
+  # 在 branch 名稱中搜尋
+  matched=$(printf '%s\n' "$branches" | grep "${GREP_OPTS[@]}" -- "$PATTERN" || true)
+  if [[ -z "$matched" ]]; then
+    continue
+  fi
+
+  count=$(printf '%s\n' "$matched" | grep -c '')
+  hit_projects=$((hit_projects + 1))
+  total_matches=$((total_matches + count))
+
+  echo "${C_BOLD}${C_CYAN}📦 $project_name${C_RESET}  ${C_DIM}($count 筆)${C_RESET}"
+  # 依大小寫設定對關鍵字上色
+  if [[ $IGNORE_CASE -eq 1 ]]; then
+    printf '%s\n' "$matched" | sed -E "s/($PATTERN)/${C_GREEN}\1${C_RESET}/Ig" | sed 's/^/  /'
+  else
+    printf '%s\n' "$matched" | sed -E "s/($PATTERN)/${C_GREEN}\1${C_RESET}/g" | sed 's/^/  /'
+  fi
+  echo
+done
+shopt -u nullglob
+
+echo "${C_BOLD}── 結果摘要 ──${C_RESET}"
+echo "掃描專案數: $total_projects"
+if [[ $hit_projects -gt 0 ]]; then
+  echo "${C_GREEN}命中專案數: $hit_projects${C_RESET}"
+  echo "${C_GREEN}命中 branch 總數: $total_matches${C_RESET}"
+  exit 0
+else
+  echo "${C_YELLOW}沒有任何 branch 名稱包含「${KEYWORD}」${C_RESET}"
+  exit 2
+fi
