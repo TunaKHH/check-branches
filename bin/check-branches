@@ -7,7 +7,8 @@
 
 set -euo pipefail
 
-DEFAULT_ROOT="${CHECK_BRANCHES_ROOT:-/Users/tuna.yu/develop/104}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_ROOT="${CHECK_BRANCHES_ROOT:-$(cd -- "$SCRIPT_DIR/../../.." && pwd)}"
 
 ROOT_DIR="$DEFAULT_ROOT"
 IGNORE_CASE=0
@@ -22,7 +23,7 @@ usage() {
   cat <<'USAGE'
 check-branches
 
-掃描 CHECK_BRANCHES_ROOT (預設: /Users/tuna.yu/develop/104) 或指定路徑底下每一個 git 專案，
+掃描 CHECK_BRANCHES_ROOT 或指定路徑底下每一個 git 專案，
 列出 branch 名稱（本地 + 遠端）中包含指定關鍵字的結果。
 
 Usage:

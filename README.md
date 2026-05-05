@@ -2,11 +2,7 @@
 
 掃描指定根目錄底下的多個 git 專案，搜尋本地或遠端 branch 名稱是否包含指定關鍵字。
 
-預設會掃描：
-
-```bash
-/Users/tuna.yu/develop/104
-```
+預設掃描根目錄會依工具所在位置推算，也可以用 `--dir` 或 `CHECK_BRANCHES_ROOT` 指定。
 
 ## 使用方式
 
@@ -17,6 +13,21 @@
 ```
 
 或把 `bin` 加到 `PATH` 後直接執行：
+
+```bash
+check-branches JIRA-1234
+```
+
+### 註冊成全域指令
+
+如果使用 zsh，先在這個 repo 根目錄執行以下指令，把工具的 `bin` 目錄加入 `PATH`：
+
+```bash
+printf '\nexport PATH="%s/bin:$PATH"\n' "$(pwd)" >> ~/.zshrc
+source ~/.zshrc
+```
+
+之後就可以在任意目錄直接執行：
 
 ```bash
 check-branches JIRA-1234
