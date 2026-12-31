@@ -227,7 +227,8 @@ for project_dir in "$ROOT_DIR"/*/; do
     esac
   fi
 
-  if [[ -z "${branches// /}" ]]; then
+  # bash 3.2 (macOS 內建) 的 ${var// /} 遇到長字串極慢，改用 pattern 比對
+  if [[ "$branches" != *[![:space:]]* ]]; then
     continue
   fi
 
