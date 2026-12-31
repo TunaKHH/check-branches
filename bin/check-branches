@@ -7,7 +7,9 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_SCRIPT_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$_SCRIPT_REAL")" && pwd)"
+unset _SCRIPT_REAL
 DEFAULT_ROOT="${CHECK_BRANCHES_ROOT:-$(cd -- "$SCRIPT_DIR/../../.." && pwd)}"
 
 ROOT_DIR="$DEFAULT_ROOT"
@@ -114,6 +116,32 @@ extract_owner_repo() {
   return 1
 }
 
+# 查單一 repo，結果寫到 <out>.branches / <out>.prs；失敗時留下 <out>.failed 與 <out>.err
+# shellcheck disable=SC2016  # $owner 等是 GraphQL 變數，不是 shell 變數
+GH_BRANCH_QUERY='query($owner:String!,$name:String!,$q:String,$endCursor:String){
+  repository(owner:$owner,name:$name){
+    refs(refPrefix:"refs/heads/",query:$q,first:100,after:$endCursor){
+      nodes{name} pageInfo{hasNextPage endCursor}
+    }
+  }
+}'
+gh_fetch() {
+  local owner_repo="$1" out="$2"
+  local args=(-f "owner=${owner_repo%%/*}" -f "name=${owner_repo##*/}")
+  # 固定字串先由 GitHub 端過濾 (不分大小寫)，大小寫之後在本機比對；regex 只能全抓
+  [[ $USE_REGEX -eq 0 ]] && args+=(-f "q=$KEYWORD")
+
+  gh api graphql --paginate "${args[@]}" -f "query=$GH_BRANCH_QUERY" \
+    --jq '.data.repository.refs.nodes[].name' \
+    >"$out.branches" 2>"$out.err" || touch "$out.failed"
+
+  if [[ $INCLUDE_PRS -eq 1 ]]; then
+    # 所有 PR (含 closed) 的 head ref — 可補捉已刪除 branch
+    gh api --paginate "repos/$owner_repo/pulls?state=all&per_page=100" \
+      --jq '.[].head.ref' 2>>"$out.err" | sort -u >"$out.prs" || touch "$out.failed"
+  fi
+}
+
 # ANSI 顏色（若非 TTY 則不上色）
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'
@@ -153,9 +181,27 @@ echo
 total_projects=0
 hit_projects=0
 total_matches=0
+failed_projects=0
+
+shopt -s nullglob
+
+# GitHub 模式：所有 repo 同時查，全部回來後再依序輸出
+if [[ $USE_GITHUB -eq 1 ]]; then
+  GH_TMP=$(mktemp -d)
+  trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$GH_TMP"' EXIT
+  gh_count=0
+  for project_dir in "$ROOT_DIR"/*/; do
+    project_dir="${project_dir%/}"
+    origin_url=$(git -C "$project_dir" remote get-url origin 2>/dev/null) || continue
+    owner_repo=$(extract_owner_repo "$origin_url") || continue
+    gh_fetch "$owner_repo" "$GH_TMP/${project_dir##*/}" &
+    gh_count=$((gh_count + 1))
+  done
+  echo "${C_DIM}↻ 同時查詢 $gh_count 個 GitHub repo ...${C_RESET}" >&2
+  wait
+fi
 
 # 逐一處理 ROOT_DIR 直屬的子資料夾
-shopt -s nullglob
 for project_dir in "$ROOT_DIR"/*/; do
   project_dir="${project_dir%/}"
   project_name="${project_dir##*/}"
@@ -182,23 +228,17 @@ for project_dir in "$ROOT_DIR"/*/; do
       continue
     fi
 
-    echo "${C_DIM}↻ gh api $owner_repo ...${C_RESET}" >&2
-    # 現存 branches
-    gh_branches=$(gh api --paginate "repos/$owner_repo/branches" --jq '.[].name' 2>/dev/null || true)
-    lines=""
-    [[ -n "$gh_branches" ]] && lines=$(printf '%s\n' "$gh_branches" | sed 's/^/[branch] /')
+    gh_out="$GH_TMP/$project_name"
+    if [[ -e "$gh_out.failed" ]]; then
+      failed_projects=$((failed_projects + 1))
+      echo "${C_RED}✗ $project_name 查詢失敗，結果不完整: $(head -n 1 "$gh_out.err")${C_RESET}"
+    fi
 
-    if [[ $INCLUDE_PRS -eq 1 ]]; then
-      # 所有 PR (含 closed) 的 head ref — 可補捉已刪除 branch
-      pr_branches=$(gh api --paginate \
-        "repos/$owner_repo/pulls?state=all&per_page=100" \
-        --jq '.[].head.ref' 2>/dev/null | sort -u || true)
-      if [[ -n "$pr_branches" ]]; then
-        # 標成 [pr-only] 的是不在現存 branch 清單中的
-        existing=$(printf '%s\n' "$gh_branches" | sort -u)
-        pr_only=$(comm -23 <(printf '%s\n' "$pr_branches") <(printf '%s\n' "$existing"))
-        [[ -n "$pr_only" ]] && lines=$(printf '%s\n%s\n' "$lines" "$(printf '%s\n' "$pr_only" | sed 's/^/[pr-only] /')")
-      fi
+    lines=$(sed 's/^/[branch] /' "$gh_out.branches")
+    if [[ -s "$gh_out.prs" ]]; then
+      # 標成 [pr-only] 的是不在現存 branch 清單中的
+      pr_only=$(comm -23 "$gh_out.prs" <(sort -u "$gh_out.branches"))
+      [[ -n "$pr_only" ]] && lines=$(printf '%s\n%s\n' "$lines" "$(printf '%s\n' "$pr_only" | sed 's/^/[pr-only] /')")
     fi
     branches="$lines"
   else
@@ -225,7 +265,8 @@ for project_dir in "$ROOT_DIR"/*/; do
     esac
   fi
 
-  if [[ -z "${branches// /}" ]]; then
+  # bash 3.2 (macOS 內建) 的 ${var// /} 遇到長字串極慢，改用 pattern 比對
+  if [[ "$branches" != *[![:space:]]* ]]; then
     continue
   fi
 
@@ -252,6 +293,9 @@ shopt -u nullglob
 
 echo "${C_BOLD}── 結果摘要 ──${C_RESET}"
 echo "掃描專案數: $total_projects"
+if [[ $failed_projects -gt 0 ]]; then
+  echo "${C_RED}查詢失敗專案數: $failed_projects (結果不完整)${C_RESET}"
+fi
 if [[ $hit_projects -gt 0 ]]; then
   echo "${C_GREEN}命中專案數: $hit_projects${C_RESET}"
   echo "${C_GREEN}命中 branch 總數: $total_matches${C_RESET}"
